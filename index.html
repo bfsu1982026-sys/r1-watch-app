@@ -48,6 +48,14 @@ label.chk input{width:22px;min-height:22px}
   </div>
 </section>
 
+<section>
+  <h2>Play songs on headphones or earphones</h2>
+  <p style="margin:0 0 10px;color:var(--mut);font-size:14px">First pair and connect them in Android Bluetooth settings. The sound follows the phone's output.</p>
+  <input id="songs" type="file" accept="audio/*" multiple aria-label="Choose songs">
+  <div class="row"><select id="track" aria-label="Song"></select></div>
+  <audio id="player" controls style="width:100%"></audio>
+</section>
+
 <section id="tools" hidden>
   <h2>Watch</h2>
   <div class="row">
@@ -115,6 +123,11 @@ function onReply(e) {
   log(`${name}: ${hex(v)}${note}`);
 }
 
+function step(msg, p, ms = 15000) {
+  say(msg);
+  return Promise.race([p, new Promise((_, no) => setTimeout(() => no(new Error(`Stuck at: ${msg} Another device may be holding the watch (GloryFit, laptop script). Close those and try again.`)), ms))]);
+}
+
 async function write33(bytes) {
   if (!ch.w) throw new Error("Write channel 33f1 not found on this watch.");
   if (ch.w.writeValueWithResponse) await ch.w.writeValueWithResponse(bytes);
@@ -125,18 +138,19 @@ async function setup() {
   const server = device.gatt;
   ch = {};
   const notifying = [];
-  for (const s of await server.getPrimaryServices()) {
-    for (const c of await s.getCharacteristics()) {
+  for (const s of await step("Step 2 of 4: reading services…", server.getPrimaryServices())) {
+    for (const c of await step("Step 3 of 4: reading channels…", s.getCharacteristics())) {
       const id = c.uuid.slice(4, 8);
       if (id === "33f1") ch.w = c;
       if (c.properties.notify || c.properties.indicate) {
-        try { await c.startNotifications(); c.addEventListener("characteristicvaluechanged", onReply); notifying.push(id); }
+        try { await step(`Step 3 of 4: listening on ${id}…`, c.startNotifications(), 8000); c.addEventListener("characteristicvaluechanged", onReply); notifying.push(id); }
         catch (_) { /* skip channels that refuse */ }
       }
     }
   }
   if (!ch.w) throw new Error("This device has no 33f1 channel. Wrong device, or it needs another service in SERVICES.");
-  await write33(clockBytes());                       // set the watch clock
+  say("Step 4 of 4: setting the clock…");
+  await step("Step 4 of 4: setting the clock…", write33(clockBytes()));
   await new Promise(r => setTimeout(r, 500));
   await write33(Uint8Array.of(0xD1, 0x0A, 0x01));   // enable Find Phone
   $("panel").hidden = false; $("tools").hidden = false; $("reconnect").hidden = false;
@@ -156,10 +170,10 @@ async function connectFlow(fresh) {
         say("Watch disconnected. Press Reconnect.", true); $("panel").hidden = true;
       });
     }
-    say("Connecting…");
-    await device.gatt.connect();
+    await step("Step 1 of 4: opening the Bluetooth link…", device.gatt.connect(), 20000);
     await setup();
   } catch (e) {
+    try { device && device.gatt.connected && device.gatt.disconnect(); } catch (_) {}
     say((e.name === "NotFoundError" ? "Nothing chosen. " : "") + e.message, true);
   }
 }
@@ -189,6 +203,16 @@ $("tools").onclick = async e => {
   try { await write33(q === "clock" ? clockBytes() : Uint8Array.of(q === "battery" ? 0xA2 : 0xA1)); say("Sent " + q + " request."); }
   catch (err) { say(err.message, true); }
 };
+let songs = [];
+function play(i) {
+  if (!songs[i]) return;
+  $("track").selectedIndex = i; URL.revokeObjectURL($("player").src);
+  $("player").src = URL.createObjectURL(songs[i]);
+  $("player").play().catch(() => say("Press play on the player."));
+}
+$("songs").onchange = e => { songs = [...e.target.files]; $("track").replaceChildren(...songs.map(f => new Option(f.name))); play(0); };
+$("track").onchange = () => play($("track").selectedIndex);
+$("player").onended = () => play($("track").selectedIndex + 1);
 if (!navigator.bluetooth) say("This browser has no Web Bluetooth. Use Chrome on Android, over HTTPS.", true);
 </script>
 </body>
