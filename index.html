@@ -1,0 +1,195 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="theme-color" content="#0f1115">
+<title>R1 Watch Console</title>
+<style>
+:root{color-scheme:dark light;--bg:#0f1115;--fg:#eceef2;--mut:#9aa1ad;--line:#2a2f3a;--card:#171a21;--a:#4c8dff;--bad:#ff6b6b}
+@media (prefers-color-scheme:light){:root{--bg:#f6f7f9;--fg:#14171c;--mut:#5b6472;--line:#d8dce3;--card:#fff;--a:#1457d9;--bad:#c62828}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.5 system-ui,sans-serif;padding:16px;max-width:560px;margin-inline:auto}
+h1{font-size:22px;margin:4px 0 12px}h2{font-size:15px;margin:0 0 10px;color:var(--mut);font-weight:600}
+section{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px;margin:12px 0}
+button,input,select{font:inherit;min-height:48px;border-radius:10px;border:1px solid var(--line);padding:0 14px;background:var(--bg);color:var(--fg);width:100%}
+button{background:var(--a);color:#fff;border:0;font-weight:600}
+button.alt{background:var(--bg);color:var(--fg);border:1px solid var(--line)}
+button:disabled{opacity:.45}
+.row{display:flex;gap:8px;margin:8px 0;flex-wrap:wrap}.row>*{flex:1 1 140px}
+#status{margin:8px 0;min-height:24px}.bad{color:var(--bad)}
+pre{margin:0;white-space:pre-wrap;word-break:break-all;max-height:200px;overflow:auto;font:13px/1.5 ui-monospace,monospace;color:var(--mut)}
+label.chk{display:flex;gap:10px;align-items:center;color:var(--mut);font-size:14px}
+label.chk input{width:22px;min-height:22px}
+</style>
+</head>
+<body>
+<h1>R1 Watch Console</h1>
+
+<section>
+  <h2>Connection</h2>
+  <label class="chk"><input type="checkbox" id="all"> Show all Bluetooth devices, not only names starting with R1</label>
+  <div class="row">
+    <button id="connect">Find &amp; connect watch</button>
+    <button id="reconnect" class="alt" hidden>Reconnect</button>
+  </div>
+  <div id="status" role="status">Switch off the laptop script and disconnect GloryFit first.</div>
+</section>
+
+<section id="panel" hidden>
+  <h2>Send a message</h2>
+  <div class="row">
+    <input id="msg" maxlength="60" placeholder="Message (60 characters max)" aria-label="Message" enterkeyhint="send">
+    <button id="send">Send</button>
+  </div>
+  <div class="row" id="quick">
+    <button class="alt">Hello</button><button class="alt">Call me</button>
+    <button class="alt">Food is ready</button><button class="alt">Time to study</button>
+  </div>
+</section>
+
+<section id="tools" hidden>
+  <h2>Watch</h2>
+  <div class="row">
+    <button class="alt" data-q="battery">Read battery</button>
+    <button class="alt" data-q="firmware">Read firmware</button>
+    <button class="alt" data-q="clock">Sync clock</button>
+  </div>
+  <h2 style="margin-top:14px">Replies from the watch</h2>
+  <pre id="log">Nothing yet.</pre>
+</section>
+
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const say = (t, bad) => { $("status").textContent = t; $("status").className = bad ? "bad" : ""; };
+const u16 = n => `0000${n}-0000-1000-8000-00805f9b34fb`;
+
+// Only these services are ever opened. Firmware and vendor services are never requested.
+const SERVICES = [0x55ff, 0x56ff, 0x180f, 0x33f0];
+
+let device = null, ch = {}, ctx = null;
+let waiter = null, busy = false;
+const logLines = [];
+
+function log(line) {
+  logLines.push(new Date().toTimeString().slice(0, 8) + " " + line);
+  logLines.splice(0, logLines.length - 40);
+  $("log").textContent = logLines.join("\n");
+}
+
+function clockBytes() {
+  const t = new Date();
+  return Uint8Array.of(0xA3, t.getFullYear() >> 8, t.getFullYear() & 255,
+    t.getMonth() + 1, t.getDate(), t.getHours(), t.getMinutes(), t.getSeconds());
+}
+
+function textFrames(text) {
+  text = [...text].filter(c => c.charCodeAt(0) >= 32 && c.charCodeAt(0) <= 0xFFFF).join("").slice(0, 60);
+  const body = [];
+  for (let i = 0; i < text.length; i++) { const c = text.charCodeAt(i); body.push(c >> 8, c & 255); }
+  const data = [4, body.length, ...body], out = [];
+  for (let i = 0; i < data.length; i += 18) out.push(Uint8Array.of(0xC5, i / 18, ...data.slice(i, i + 18)));
+  out.push(Uint8Array.of(0xC5, 0xFD));
+  return out;
+}
+
+const hex = v => [...new Uint8Array(v.buffer, v.byteOffset, v.byteLength)]
+  .map(b => b.toString(16).padStart(2, "0")).join(" ");
+
+function beep() {
+  if (navigator.vibrate) navigator.vibrate([400, 150, 400, 150, 400]);
+  if (!ctx) return;
+  const o = ctx.createOscillator(); o.frequency.value = 1500; o.connect(ctx.destination);
+  o.start(); o.stop(ctx.currentTime + 0.8);
+}
+
+function onReply(e) {
+  const v = e.target.value, b = new Uint8Array(v.buffer, v.byteOffset, v.byteLength);
+  const name = e.target.uuid.slice(4, 8);
+  let note = "";
+  if (name === "33f2" && b[0] === 0xC5 && waiter) waiter();
+  if (name === "33f2" && b[0] === 0xA1 && b.length > 1) note = "  firmware " + new TextDecoder().decode(b.slice(1));
+  if ((name === "33f2" && b[0] === 0xA2 && b.length > 1) || name === "2a19") note = `  battery ${b[b.length - 1]}%`;
+  if (b.length === 2 && b[0] === 0xD1 && b[1] === 0x0A) { note = "  Find Phone tapped"; beep(); }
+  log(`${name}: ${hex(v)}${note}`);
+}
+
+async function write33(bytes) {
+  if (!ch.w) throw new Error("Write channel 33f1 not found on this watch.");
+  if (ch.w.writeValueWithResponse) await ch.w.writeValueWithResponse(bytes);
+  else await ch.w.writeValue(bytes);
+}
+
+async function setup() {
+  const server = device.gatt;
+  ch = {};
+  const notifying = [];
+  for (const s of await server.getPrimaryServices()) {
+    for (const c of await s.getCharacteristics()) {
+      const id = c.uuid.slice(4, 8);
+      if (id === "33f1") ch.w = c;
+      if (c.properties.notify || c.properties.indicate) {
+        try { await c.startNotifications(); c.addEventListener("characteristicvaluechanged", onReply); notifying.push(id); }
+        catch (_) { /* skip channels that refuse */ }
+      }
+    }
+  }
+  if (!ch.w) throw new Error("This device has no 33f1 channel. Wrong device, or it needs another service in SERVICES.");
+  await write33(clockBytes());                       // set the watch clock
+  await new Promise(r => setTimeout(r, 500));
+  await write33(Uint8Array.of(0xD1, 0x0A, 0x01));   // enable Find Phone
+  $("panel").hidden = false; $("tools").hidden = false; $("reconnect").hidden = false;
+  say(`Connected to ${device.name || "device"}. Listening on: ${notifying.join(", ") || "none"}.`);
+}
+
+async function connectFlow(fresh) {
+  if (!navigator.bluetooth) return say("This browser has no Web Bluetooth. Use Chrome on Android, over HTTPS.", true);
+  try {
+    ctx = ctx || new (window.AudioContext || window.webkitAudioContext)();
+    if (fresh) {
+      say("Choose your watch in the list…");
+      device = await navigator.bluetooth.requestDevice(
+        $("all").checked ? { acceptAllDevices: true, optionalServices: SERVICES }
+                         : { filters: [{ namePrefix: "R1" }], optionalServices: SERVICES });
+      device.addEventListener("gattserverdisconnected", () => {
+        say("Watch disconnected. Press Reconnect.", true); $("panel").hidden = true;
+      });
+    }
+    say("Connecting…");
+    await device.gatt.connect();
+    await setup();
+  } catch (e) {
+    say((e.name === "NotFoundError" ? "Nothing chosen. " : "") + e.message, true);
+  }
+}
+
+async function sendText(text) {
+  if (!text || busy) return;
+  busy = true;
+  try {
+    for (const f of textFrames(text)) {
+      const ack = new Promise((ok, no) => { const t = setTimeout(() => { waiter = null; no(new Error("Watch did not acknowledge the message.")); }, 3000);
+        waiter = () => { clearTimeout(t); waiter = null; ok(); }; });
+      await write33(f); await ack;
+    }
+    await write33(Uint8Array.from([0xAB, 0, 0, 0, 1, 1, 0, 0]));   // buzz
+    say("Sent: " + text);
+  } catch (e) { say(e.message, true); }
+  busy = false;
+}
+
+$("connect").onclick = () => connectFlow(true);
+$("reconnect").onclick = () => connectFlow(false);
+$("send").onclick = () => sendText($("msg").value);
+$("msg").onkeydown = e => { if (e.key === "Enter") sendText($("msg").value); };
+$("quick").onclick = e => { if (e.target.tagName === "BUTTON") { $("msg").value = e.target.textContent; sendText(e.target.textContent); } };
+$("tools").onclick = async e => {
+  const q = e.target.dataset.q; if (!q) return;
+  try { await write33(q === "clock" ? clockBytes() : Uint8Array.of(q === "battery" ? 0xA2 : 0xA1)); say("Sent " + q + " request."); }
+  catch (err) { say(err.message, true); }
+};
+if (!navigator.bluetooth) say("This browser has no Web Bluetooth. Use Chrome on Android, over HTTPS.", true);
+</script>
+</body>
+</html>
